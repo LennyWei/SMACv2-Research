@@ -60,6 +60,12 @@ def main():
     nn.Linear(64, n_actions),
     )
     
+    critic = nn.Sequential(
+        nn.Linear(env_info["state_shape"], 64),
+        nn.Tanh(),
+        nn.Linear(64, 1),
+    )
+    
     rollout = {
         "observation": [],
         "action_mask": [],
