@@ -76,7 +76,9 @@ def main():
         "terminated": [],
         "values": [], # from the critic output
     }
-    
+    n_ppo_passes = 4
+    gamma = 0.5
+
     n_episodes = 1    
     print("Training episodes")
     for e in range(n_episodes):
@@ -96,6 +98,7 @@ def main():
             mask = np.asarray(env.get_avail_actions(), dtype=bool)
             obs_tensor = torch.as_tensor(np.asarray(obs), dtype=torch.float32)
             mask_tensor = torch.as_tensor(mask, dtype=torch.bool)
+            state_tensor = torch.as_tensor(np.asarray(state), dtype=torch.float32)
             
             actions = []
             # for agent_id in range(n_agents):
@@ -110,6 +113,8 @@ def main():
                 policy = Categorical(logits=logits.masked_fill(~mask_tensor, -torch.inf))
                 chosen = policy.sample()
                 old_log_probs = policy.log_prob(chosen).numpy()
+                
+                value = critic(state_tensor).item() # turns (1,) output to scalar
 
             actions = chosen.tolist()
             print(f"actions are {actions} for episode {e} step {step}")
@@ -121,17 +126,44 @@ def main():
             rollout["actions_taken"].append(actions)
             rollout["old_log_probs"].append(old_log_probs)
             rollout["global_state"].append(state)
+            rollout["values"].append(value)
 
             reward, terminated, _ = env.step(actions)
             
             rollout["rewards"].append(reward)
             rollout["terminated"].append(terminated)
             
-            if len(rollout["rewards"]) == 3:
+            #
+
+
+            if len(rollout["rewards"]) == 64:
+                #printing
                 for key in ("actions_taken", "old_log_probs", "global_state", "rewards"):
                     batch = np.stack(rollout[key], axis=0)
-                    print(key, batch.shape)
-            
+                    print(key, batch.shape, np.stack(rollout["values"], axis=0).shape)
+
+
+                # td error
+                td_errors = []
+                for i in range(len(rollout["rewards"])):
+
+                    # if terminated, 0
+                    if rollout["terminated"][i]:
+                        td_errors.append(0)
+                    else:
+
+                        # what about the end of the rollout?
+
+                        if i == len(rollout["rewards"])-1:
+                            target = 0
+                        else:
+                            target = rollout["rewards"][i] + gamma * rollout["values"][i+1]
+
+                        td_error = rollout["values"][i] - target
+
+                        td_errors.append(td_error)
+
+
             time.sleep(0.15)
             episode_reward += reward
             step += 1

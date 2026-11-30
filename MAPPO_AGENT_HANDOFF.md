@@ -10,10 +10,11 @@ I implemented PPO-Clip for CartPole in PyTorch. I’ve worked through categorica
 
 ## Current progress and next step
 
-- The original random-agent demo completed a live StarCraft II run on Windows. From this checkout in PowerShell, use `$env:SC2PATH = 'D:\Battlenet\StarCraft II'` and `& .\.venv\Scripts\python.exe -u -m smacv2.examples.random_agents`. NumPy and PyTorch now import in the current SMAC `.venv`.
+- The original random-agent demo completed a live StarCraft II run on Windows with `$env:SC2PATH = 'D:\Battlenet\StarCraft II'` and `& .\.venv\Scripts\python.exe -u -m smacv2.examples.random_agents` in PowerShell. The current machine has neither of those paths. Its default Python imports NumPy and PyTorch and needs the SMACv2 dependencies for a live run.
 - In the debugger, I inspected each ally’s legal action IDs and confirmed that a shared linear actor maps `(10, 170) @ (170, 17)` to `(10, 17)`. We walked through masking the scores, sampling one action per ally, and looking up the log-probability of each chosen action. `env.get_state()` supplies the critic’s input vector. `V(state)` is the scalar it will predict.
 - In [`random_agents.py`](smacv2/examples/random_agents.py), I now collect a one-episode rollout using a shared PyTorch actor, masked `Categorical` sampling, and the sampled actions’ log-probabilities. The collector saves the global state, reward, and end flag. It prints stacked shapes after three transitions.
-- **Resume here.** Add the centralized critic next to the actor. During collection, feed it the current global state before `env.step()` and append one scalar prediction to `rollout["values"]`. Include `values` in the three-step shape check and expect `(3,)`. Then use those predictions for team GAE.
+- The centralized critic is defined next to the actor and `rollout["values"]` is initialized. A PyTorch check with three synthetic `(306,)` states confirmed that each forward pass returns a `(1,)` tensor and the three scalar predictions stack to shape `(3,)`.
+- **Resume here.** Wire the critic into the rollout loop. Feed it the current global state under `torch.no_grad()` before `env.step()` and append one scalar prediction to `rollout["values"]`. Add `values` to the existing three-step shape check and expect `(3,)`. The next exercise is team GAE.
 
 ## Mental model to carry forward
 
