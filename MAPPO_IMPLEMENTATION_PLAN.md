@@ -1,4 +1,4 @@
-# MAPPO on SMACv2
+# MAPPO Implementation and Learning Plan
 
 ## Project goal
 
@@ -10,11 +10,16 @@ I implemented PPO-Clip for CartPole in PyTorch. I’ve worked through categorica
 
 ## Current progress and next step
 
-- The original random-agent demo completed a live StarCraft II run on Windows with `$env:SC2PATH = 'D:\Battlenet\StarCraft II'` and `& .\.venv\Scripts\python.exe -u -m smacv2.examples.random_agents` in PowerShell. The current machine has neither of those paths. Its default Python imports NumPy and PyTorch and needs the SMACv2 dependencies for a live run.
+- The original random-agent demo completed a live StarCraft II run on Windows with `$env:SC2PATH = 'D:\Battlenet\StarCraft II'` and `& .\.venv\Scripts\python.exe -u -m smacv2.examples.random_agents` in PowerShell. When switching machines, check the local StarCraft installation path and the Python environment. The latest TD/GAE review used synthetic inputs with NumPy and PyTorch.
 - In the debugger, I inspected each ally’s legal action IDs and confirmed that a shared linear actor maps `(10, 170) @ (170, 17)` to `(10, 17)`. We walked through masking the scores, sampling one action per ally, and looking up the log-probability of each chosen action. `env.get_state()` supplies the critic’s input vector. `V(state)` is the scalar it will predict.
-- In [`random_agents.py`](smacv2/examples/random_agents.py), I now collect a one-episode rollout using a shared PyTorch actor, masked `Categorical` sampling, and the sampled actions’ log-probabilities. The collector saves the global state, reward, and end flag. It prints stacked shapes after three transitions.
-- The centralized critic is defined next to the actor and `rollout["values"]` is initialized. A PyTorch check with three synthetic `(306,)` states confirmed that each forward pass returns a `(1,)` tensor and the three scalar predictions stack to shape `(3,)`.
-- **Resume here.** Wire the critic into the rollout loop. Feed it the current global state under `torch.no_grad()` before `env.step()` and append one scalar prediction to `rollout["values"]`. Add `values` to the existing three-step shape check and expect `(3,)`. The next exercise is team GAE.
+- In [`random_agents.py`](smacv2/examples/random_agents.py), the collector uses a shared PyTorch actor, masked `Categorical` sampling, and a centralized critic. It records the observations, action masks, sampled actions, old log-probabilities, global state, and one scalar value before `env.step()`, then adds the team reward and end flag. It starts post-processing at 64 steps or at the final episode’s end.
+- The TD loop uses `target - value` and zero bootstrap on episode end. The backward GAE loop uses `gamma = 0.99` and `gae_lambda = 0.95` and resets the carry at episode boundaries. Synthetic checks passed for a terminal step and for a buffer spanning two episodes. The mid-episode cutoff now calls the critic on the post-action state under `torch.no_grad()`. The current code passed a synthetic cutoff test with final reward `2`, current value `5`, and next value `6`. Its final TD error and advantage both came out to `2.94`.
+- The PPO loop now builds fixed critic targets from raw advantages, normalizes the actor advantages once per chunk, and shuffles timestep minibatches for four passes. It reapplies the recorded action masks, uses the stored log-probabilities as references, averages the actor objective over active allies, and clears the buffer after updating. I ran 15 live training episodes and saw finite losses. The visual impression is preliminary until there is a separate win-rate evaluation.
+- The trainer now prints one summary per completed episode with its length, cumulative environment steps, return, and battle result. A synthetic run verified the logging across a 64-step rollout cutoff and the final partial chunk. The sleep and per-step prints are gone. The Windows `.venv` has PyTorch `2.11.0+cu128`, and CUDA allocation succeeded on the RTX 3070. The current trainer uses the CPU by default.
+- A live run reached 64,760 environment steps before an SC2 relaunch failed. The last intact snapshot is `checkpoints/terran_10v11_run1/actor_0060160.pt`. It contains the actor and step count, so `--resume` can reuse that policy and start with a fresh critic and optimizers.
+- Each run now saves `latest.pt` after every completed PPO update, along with periodic and final step-numbered snapshots. New snapshots include both networks, both optimizer states, and the step and completed-episode counters. `--resume PATH --episodes N` starts `N` new battles from a snapshot and writes to a new run directory. A synthetic interruption and resume test verified the saved step count and both restored optimizer step counts.
+- The continued run saved a final snapshot at 86,100 steps in `checkpoints/terran_10v11_hh597jhu/actor_0086100.pt`. Use `--evaluate PATH --eval-episodes 100` to measure a saved actor's win rate and mean return on fresh episodes. The evaluation-only path loaded that file and passed a synthetic smoke test.
+- **Resume here.** Evaluate the 86,100-step snapshot, compare it with earlier snapshots and the random legal policy, and record the results by training step.
 
 ## Mental model to carry forward
 
@@ -32,10 +37,10 @@ I implemented PPO-Clip for CartPole in PyTorch. I’ve worked through categorica
    | Legal-action masks | `(3, 10, 17)` |
    | Actions and old log-probabilities | `(3, 10)` each |
    | Global states | `(3, 306)` |
-   | Rewards, end flags, and eventually critic values | `(3,)` each |
+   | Rewards, end flags, critic values, advantages, and return targets | `(3,)` each |
 
 2. **Collect with a shared PyTorch actor.** Feed all allies’ observations through one network, apply each ally’s mask to its row of logits, and sample one action per row from a batched `Categorical`. Record the sampled actions and their log-probabilities. Check that every action is legal and that the policy weights stay fixed throughout collection. Use fresh rollouts from this actor for PPO.
-3. **Add the centralized critic and team GAE.** Predict one value per global state and compute one advantage and return target per timestep. Stop GAE at episode boundaries. Use zero bootstrap when a battle terminates and `V(next_state)` when a collection chunk ends mid-battle. Check the wrapper’s episode-limit behavior before treating timeouts as truncations. Share the timestep advantage across its active allies.
+3. **Finish and verify team GAE.** Predict one value per global state and compute one advantage and return target per timestep. Stop GAE at episode boundaries. Use zero bootstrap when a battle terminates and `V(next_state)` when a collection chunk ends mid-battle. Check the wrapper’s episode-limit behavior before treating timeouts as truncations. Keep advantages shaped `(T,)` until preparing the actor batch, then use each timestep’s advantage for its active allies.
 4. **Reuse PPO-Clip.** Recompute each chosen action’s log-probability with its recorded observation and mask. Verify `exp(new_logp - old_logp)` is near `1` before the first update. Use a separate mask for including actor examples. A dead unit still takes the legal no-op in the joint action, contributes no actor loss, and does not end the team episode by itself. Use one critic loss term per team timestep and keep return targets fixed across the PPO epochs. After the updates, clear the buffer and collect with the updated actor. Reset the environment at episode boundaries.
 5. **Establish the baseline.** Save and reload the trained actor. Evaluate it on fresh Terran 10-vs-11 episodes and report wins divided by completed episodes using `info["battle_won"]`. Run the random legal policy on the same scenario for comparison, and record the configuration, episode count, and evaluation action-selection rule. Use a short training run to verify that updates, checkpointing, and evaluation work before interpreting win rates.
 
