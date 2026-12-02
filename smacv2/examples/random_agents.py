@@ -1,5 +1,6 @@
 from __future__ import absolute_import, division, print_function
 
+import random
 import time
 from argparse import ArgumentParser
 from os import replace
@@ -9,6 +10,7 @@ from tempfile import mkdtemp
 import numpy as np
 from absl import logging
 from smacv2.env import StarCraft2Env
+from smacv2.env.starcraft2.distributions import Distribution
 from smacv2.env.starcraft2.wrapper import StarCraftCapabilityEnvWrapper
 
 import torch
@@ -21,13 +23,40 @@ from torch.utils.tensorboard import SummaryWriter
 logging.set_verbosity(logging.DEBUG)
 
 
-def save_checkpoint(path, checkpoint):
+def save_checkpoint(path, checkpoint, fallback_path=None):
     temporary_path = path.with_suffix(".tmp")
     torch.save(checkpoint, temporary_path)
-    temporary_path.replace(path)
+    for delay in (0.05, 0.15, 0.35, None):
+        try:
+            return temporary_path.replace(path)
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            if delay is not None:
+                time.sleep(delay)
+                continue
+            if fallback_path is None:
+                raise
+            return save_checkpoint(fallback_path, checkpoint)
 
 
-def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=100):
+def set_distribution_rng(distribution, rng):
+    # Starting-position distributions can contain other distributions.
+    for name, value in vars(distribution).items():
+        if isinstance(value, np.random.Generator):
+            setattr(distribution, name, rng)
+        elif isinstance(value, Distribution):
+            set_distribution_rng(value, rng)
+
+
+def main(
+    n_episodes=2000,
+    resume_path=None,
+    evaluate_path=None,
+    eval_episodes=100,
+    eval_seed=None,
+    reward_max=None,
+):
 
     distribution_config = {
         "n_units": 10,
@@ -51,6 +80,7 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
     env = StarCraftCapabilityEnvWrapper(
         capability_config=distribution_config,
         map_name="10gen_terran",
+        seed=eval_seed if evaluate_path is not None else None,
         debug=False,
         conic_fov=False,
         use_unit_ranges=True,
@@ -86,12 +116,18 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
         print(f"Evaluating step {env_steps} on {eval_episodes} fresh episodes", flush=True)
         try:
             with torch.device("cpu"):
-                results = evaluate(env, actor, episodes=eval_episodes)
+                results = evaluate(env, actor, episodes=eval_episodes, seed=eval_seed)
         finally:
             env.close()
-        print(f"env_steps={env_steps} episodes={eval_episodes} "
-            f"win_rate={results['win_rate']:.1%} mean_return={results['mean_return']:.3f}")
+        print(
+            f"env_steps={env_steps} episodes={eval_episodes} "
+            f"win_rate={results['win_rate']:.1%} mean_return={results['mean_return']:.3f} "
+            f"mean_raw_return={results['mean_raw_return']:.3f} "
+            f"mean_enemies_killed={results['mean_enemies_killed']:.2f}"
+        )
         return
+    
+    # setting run device, GPU is a little slower than cpu i think
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.set_default_device("cpu")
     
@@ -112,16 +148,19 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
         "terminated": [],
         "values": [], # from the critic output
     }
+    
     n_ppo_passes = 4
     gamma = 0.99
     gae_lambda = 0.95
-
     total_env_steps = 0
     completed_episodes = 0
+    
     if resume_path is not None:
         checkpoint = torch.load(resume_path, map_location="cpu", weights_only=True)
         actor.load_state_dict(checkpoint["actor"])
         total_env_steps = checkpoint["env_steps"]
+        if reward_max is None:
+            reward_max = checkpoint.get("reward_max")
         if "critic" in checkpoint:
             critic.load_state_dict(checkpoint["critic"])
             actor_optimizer.load_state_dict(checkpoint["actor_optimizer"])
@@ -138,8 +177,8 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
     checkpoint_root = Path("checkpoints")
     checkpoint_root.mkdir(exist_ok=True)
     checkpoint_dir = Path(mkdtemp(prefix="terran_10v11_", dir=checkpoint_root))
-    checkpoint_path = checkpoint_dir / "latest.pt"
-    print(f"Run checkpoint: {checkpoint_path}", flush=True)
+    latest_checkpoint_path = checkpoint_dir / "latest.pt" # with path object, / joins paths
+    print(f"Run checkpoint: {latest_checkpoint_path}", flush=True)
     
     writer = SummaryWriter(str(checkpoint_dir / "tensorboard"))
 
@@ -148,6 +187,11 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
     
     for e in range(n_episodes):
         env.reset()
+        if reward_max is None:
+            reward_max = env.max_reward
+        env.env.max_reward = reward_max
+        if e == 0:
+            print(f"Training reward max: {reward_max:g}", flush=True)
         terminated = False
         episode_reward = 0.0
         episode_steps = 0
@@ -321,12 +365,16 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
                     "critic_optimizer": critic_optimizer.state_dict(),
                     "env_steps": total_env_steps,
                     "completed_episodes": completed_episodes,
+                    "reward_max": reward_max,
                 }
-                save_checkpoint(checkpoint_path, checkpoint)
+                snapshot_path = checkpoint_dir / f"actor_{total_env_steps:07d}.pt"
+                checkpoint_path = save_checkpoint(latest_checkpoint_path, checkpoint, snapshot_path)
+                if checkpoint_path == snapshot_path:
+                    print(f"Could not replace {latest_checkpoint_path}. Saved {snapshot_path}", flush=True)
                 if total_env_steps >= next_checkpoint_step or final_step:
-                    snapshot_path = checkpoint_dir / f"actor_{total_env_steps:07d}.pt"
-                    save_checkpoint(snapshot_path, checkpoint)
-                    print(f"Saved {snapshot_path}", flush=True)
+                    if checkpoint_path != snapshot_path:
+                        save_checkpoint(snapshot_path, checkpoint)
+                        print(f"Saved {snapshot_path}", flush=True)
                     next_checkpoint_step += checkpoint_interval    
 
         print(
@@ -345,19 +393,32 @@ def main(n_episodes=2000, resume_path=None, evaluate_path=None, eval_episodes=10
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     actor.cpu().load_state_dict(checkpoint["actor"])
 
-    print(checkpoint["env_steps"], evaluate(env, actor, episodes=eval_episodes))
-    print("random", evaluate(env, episodes=eval_episodes))
+    print(checkpoint["env_steps"], evaluate(env, actor, episodes=eval_episodes, seed=eval_seed))
+    print("random", evaluate(env, episodes=eval_episodes, seed=eval_seed))
     writer.close()
 
 @torch.no_grad()
-def evaluate(env, actor=None, episodes=100):
+def evaluate(env, actor=None, episodes=100, seed=None):
     if actor is not None:
         actor.eval()
+    if seed is not None:
+        scenario_rng = np.random.default_rng(seed)
+        for distribution in env.env_key_to_distribution_map.values():
+            set_distribution_rng(distribution, scenario_rng)
 
     wins = 0
     total_reward = 0.0
-    for _ in range(episodes):
+    total_raw_reward = 0.0
+    enemies_killed = 0
+    for episode in range(episodes):
+        if seed is not None:
+            episode_seed = (seed + episode) % (2**32)
+            # Team order is also shuffled with Python's global RNG.
+            random.seed(episode_seed)
+            np.random.seed(episode_seed)
+            torch.manual_seed(episode_seed)
         env.reset()
+        reward_divisor = env.max_reward / env.reward_scale_rate if env.reward_scale else 1.0
         terminated = False
         while not terminated:
             mask = np.asarray(env.get_avail_actions(), dtype=bool)
@@ -370,10 +431,17 @@ def evaluate(env, actor=None, episodes=100):
 
             reward, terminated, info = env.step(actions)
             total_reward += reward
+            total_raw_reward += reward * reward_divisor
 
         wins += int(info["battle_won"])
+        enemies_killed += info["dead_enemies"]
 
-    return {"win_rate": wins / episodes, "mean_return": total_reward / episodes}
+    return {
+        "win_rate": wins / episodes,
+        "mean_return": total_reward / episodes,
+        "mean_raw_return": total_raw_reward / episodes,
+        "mean_enemies_killed": enemies_killed / episodes,
+    }
 
 if __name__ == "__main__":
     parser = ArgumentParser()
@@ -382,14 +450,26 @@ if __name__ == "__main__":
     mode.add_argument("--evaluate", type=Path, help="Evaluate a saved actor on fresh episodes.")
     parser.add_argument("--episodes", type=int, default=2000, help="Number of new episodes to train.")
     parser.add_argument("--eval-episodes", type=int, default=100, help="Number of episodes per evaluation.")
+    parser.add_argument(
+        "--eval-seed", type=int, help="Seed for matching evaluation lineups and starting positions."
+    )
+    parser.add_argument(
+        "--reward-max", type=float, help="Fixed max_reward for training. Defaults to the saved value on resume."
+    )
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be at least 1")
     if args.eval_episodes < 1:
         parser.error("--eval-episodes must be at least 1")
+    if args.eval_seed is not None and not 0 <= args.eval_seed < 2**32:
+        parser.error("--eval-seed must be between 0 and 2**32 - 1")
+    if args.reward_max is not None and (not np.isfinite(args.reward_max) or args.reward_max <= 0):
+        parser.error("--reward-max must be a positive finite number")
     main(
         n_episodes=args.episodes,
         resume_path=args.resume,
         evaluate_path=args.evaluate,
         eval_episodes=args.eval_episodes,
+        eval_seed=args.eval_seed,
+        reward_max=args.reward_max,
     )
