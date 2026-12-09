@@ -155,7 +155,7 @@ def main(
     total_env_steps = 0
     completed_episodes = 0
     
-    if resume_path is not None:
+    if resume_path is not None: # restore the training state
         checkpoint = torch.load(resume_path, map_location="cpu", weights_only=True)
         actor.load_state_dict(checkpoint["actor"])
         total_env_steps = checkpoint["env_steps"]
@@ -174,9 +174,12 @@ def main(
                 flush=True,
             )
 
-    checkpoint_root = Path("checkpoints")
-    checkpoint_root.mkdir(exist_ok=True)
-    checkpoint_dir = Path(mkdtemp(prefix="terran_10v11_", dir=checkpoint_root))
+    if resume_path is not None:
+        checkpoint_dir = Path(resume_path).parent
+    else:
+        checkpoint_root = Path("checkpoints")
+        checkpoint_root.mkdir(exist_ok=True)
+        checkpoint_dir = Path(mkdtemp(prefix="terran_10v11_", dir=checkpoint_root))
     latest_checkpoint_path = checkpoint_dir / "latest.pt" # with path object, / joins paths
     print(f"Run checkpoint: {latest_checkpoint_path}", flush=True)
     
@@ -216,7 +219,7 @@ def main(
             #     action = np.random.choice(avail_actions_ind)
             #     actions.append(action)
             
-            with torch.no_grad():
+            with torch.no_grad(): # feed into actor, grab the log probs, get value from critic too
                 logits = actor(obs_tensor)
                 policy = Categorical(logits=logits.masked_fill(~mask_tensor, -torch.inf))
                 chosen = policy.sample()

@@ -59,3 +59,23 @@ At each meaningful milestone, update the progress section with what we verified 
 
 - [SMACv2 repository and random-action example](https://github.com/oxwhirl/smacv2/blob/main/README.md)
 - [MAPPO training loop and per-agent PPO objective](https://arxiv.org/html/2103.01955#A1)
+
+
+# Notes for myself
+differences in implementation from the good mappo (one from the paper):
+
+each agent has their unique value function values V(Global state, agent obs)
+
+Actual actor/critic networks have RNN <- important
+Truncated Backpropagation Through Time (TBPTT)
+
+they train the critic with GAEs first, then recalc the advantages for actor ppo
+
+(look at gpt's list)
+
+MARL PPO SUITE:
+they also have multi starcraft environments running simultaneously
+
+they also had different critic loss calculations (i have mean squared error), like huber loss, value clipping, value normalization
+
+KL divergence monitoring? idk
