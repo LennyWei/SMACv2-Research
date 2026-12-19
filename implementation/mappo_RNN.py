@@ -1,16 +1,12 @@
 from __future__ import absolute_import, division, print_function
 
-import random
-import time
 from argparse import ArgumentParser
-from os import replace
 from pathlib import Path
 from tempfile import mkdtemp
 
 import numpy as np
 from absl import logging
 from smacv2.env import StarCraft2Env
-from smacv2.env.starcraft2.distributions import Distribution
 from smacv2.env.starcraft2.wrapper import StarCraftCapabilityEnvWrapper
 
 import torch
@@ -18,36 +14,10 @@ from torch import nn
 from torch.distributions import Categorical
 from torch.utils.tensorboard import SummaryWriter
 
-
+from actor_critic_implementation import Actor
+import helper
 
 logging.set_verbosity(logging.DEBUG)
-
-
-def save_checkpoint(path, checkpoint, fallback_path=None):
-    temporary_path = path.with_suffix(".tmp")
-    torch.save(checkpoint, temporary_path)
-    for delay in (0.05, 0.15, 0.35, None):
-        try:
-            return temporary_path.replace(path)
-        except PermissionError as error:
-            if getattr(error, "winerror", None) not in (5, 32, 33):
-                raise
-            if delay is not None:
-                time.sleep(delay)
-                continue
-            if fallback_path is None:
-                raise
-            return save_checkpoint(fallback_path, checkpoint)
-
-
-def set_distribution_rng(distribution, rng):
-    # Starting-position distributions can contain other distributions.
-    for name, value in vars(distribution).items():
-        if isinstance(value, np.random.Generator):
-            setattr(distribution, name, rng)
-        elif isinstance(value, Distribution):
-            set_distribution_rng(value, rng)
-
 
 def main(
     n_episodes=2000,
@@ -59,8 +29,8 @@ def main(
 ):
 
     distribution_config = {
-        "n_units": 10,
-        "n_enemies": 11,
+        "n_units": 5,
+        "n_enemies": 5,
         "team_gen": {
             "dist_type": "weighted_teams",
             "unit_types": ["marine", "marauder", "medivac"],
@@ -82,7 +52,7 @@ def main(
         map_name="10gen_terran",
         seed=eval_seed if evaluate_path is not None else None,
         debug=False,
-        conic_fov=False,
+        conic_fov=True,
         use_unit_ranges=True,
         min_attack_range=2,
         obs_own_pos=True,
@@ -96,12 +66,7 @@ def main(
     cap_size = env_info["cap_shape"]
 
 
-
-    actor = nn.Sequential(
-    nn.Linear(env_info["obs_shape"], 64),
-    nn.Tanh(),
-    nn.Linear(64, n_actions),
-    )
+    actor = Actor(env_info["obs_shape"], n_actions)
     
     critic = nn.Sequential(
         nn.Linear(env_info["state_shape"], 64),
@@ -116,7 +81,7 @@ def main(
         print(f"Evaluating step {env_steps} on {eval_episodes} fresh episodes", flush=True)
         try:
             with torch.device("cpu"):
-                results = evaluate(env, actor, episodes=eval_episodes, seed=eval_seed)
+                results = helper.evaluate(env, actor, episodes=eval_episodes, seed=eval_seed)
         finally:
             env.close()
         print(
@@ -147,6 +112,7 @@ def main(
         "rewards": [],
         "terminated": [],
         "values": [], # from the critic output
+        "hidden":[], # RNN hidden values every timestep
     }
     
     n_ppo_passes = 4
@@ -190,6 +156,7 @@ def main(
     
     for e in range(n_episodes):
         env.reset()
+        hidden = torch.zeros(n_agents, 64) 
         if reward_max is None:
             reward_max = env.max_reward
         env.env.max_reward = reward_max
@@ -213,14 +180,11 @@ def main(
             state_tensor = torch.as_tensor(np.asarray(state), dtype=torch.float32)
             
             actions = []
-            # for agent_id in range(n_agents):
-            #     avail_actions = env.get_avail_agent_actions(agent_id)
-            #     avail_actions_ind = np.nonzero(avail_actions)[0]
-            #     action = np.random.choice(avail_actions_ind)
-            #     actions.append(action)
             
             with torch.no_grad(): # feed into actor, grab the log probs, get value from critic too
-                logits = actor(obs_tensor)
+                rollout["hidden"].append(hidden.detach().clone()) # hidden is the memory before observing observations
+                
+                logits, hidden = actor.forward(obs_tensor, hidden) # note hidden gets overridden
                 policy = Categorical(logits=logits.masked_fill(~mask_tensor, -torch.inf))
                 chosen = policy.sample()
                 old_log_probs = policy.log_prob(chosen).cpu().numpy()
@@ -250,12 +214,7 @@ def main(
             final_step = e == n_episodes - 1 and (terminated) # at the very last episode & last step
             
             # ROLLING OUT
-            if len(rollout["rewards"]) == 256 or final_step:
-                # #printing
-                # for key in ("actions_taken", "old_log_probs", "global_state", "rewards"):
-                #     batch = np.stack(rollout[key], axis=0)
-                #     print(key, batch.shape, np.stack(rollout["values"], axis=0).shape)
-                # td error
+            if len(rollout["rewards"]) == 256 or final_step: # make groups of 4, pick groups randomly minibatch 
                 td_errors = []
                 for i in range(len(rollout["rewards"])):
                     # restate our info
@@ -280,6 +239,7 @@ def main(
 
                     td_errors.append(td_error)
                 
+                
                 # GAE Generalized Advantage Estimate
                 advantage = [0] * len(td_errors)
                 next_advantage = 0.0
@@ -294,7 +254,7 @@ def main(
                     next_advantage = advantage[i]
                 
                 
-                # setup for training (convert to tensors and some calculations)
+                # set up for training (convert to tensors and some calculations)
                 observations = torch.as_tensor(np.stack(rollout["observation"]), dtype=torch.float32)
                 action_masks = torch.as_tensor(np.stack(rollout["action_mask"]), dtype=torch.bool)
                 
@@ -314,16 +274,20 @@ def main(
                     actor_advantages = (team_advantages - mean) / (spread + 1e-8) # protects against divide by 0
                 
                 per_ally_advantages = actor_advantages[:, None].expand_as(actions) # this will expand such that each ally will have their own advantage for their action taken (which is the same advantage tho)
-                
 
                 # PPO, get the reference log probs (we already stored this)
                 reference_log_probs = torch.as_tensor(np.stack(rollout["old_log_probs"]), dtype=torch.float32)
+                
+
+                chunks_per_batch = 16
+                done = torch.as_tensor(rollout["terminated"], dtype=torch.bool)
+
                 # BATCH AND TRAIN
                 for _ in range(n_ppo_passes):
-                    for idx in torch.randperm(len(actions)).split(64):
-                        
+                    for idx in torch.randperm(len(actions)//4).split(chunks_per_batch):
                         # do the masking and calculating probability distributions again
                         logits = actor(observations[idx])
+                        
                         masked_logits = logits.masked_fill(~action_masks[idx], -torch.inf)
                         new_distribution = Categorical(logits=masked_logits)
                         new_log_probs = new_distribution.log_prob(actions[idx])
@@ -371,12 +335,12 @@ def main(
                     "reward_max": reward_max,
                 }
                 snapshot_path = checkpoint_dir / f"actor_{total_env_steps:07d}.pt"
-                checkpoint_path = save_checkpoint(latest_checkpoint_path, checkpoint, snapshot_path)
+                checkpoint_path = helper.save_checkpoint(latest_checkpoint_path, checkpoint, snapshot_path)
                 if checkpoint_path == snapshot_path:
                     print(f"Could not replace {latest_checkpoint_path}. Saved {snapshot_path}", flush=True)
                 if total_env_steps >= next_checkpoint_step or final_step:
                     if checkpoint_path != snapshot_path:
-                        save_checkpoint(snapshot_path, checkpoint)
+                        helper.save_checkpoint(snapshot_path, checkpoint)
                         print(f"Saved {snapshot_path}", flush=True)
                     next_checkpoint_step += checkpoint_interval    
 
@@ -396,55 +360,10 @@ def main(
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     actor.cpu().load_state_dict(checkpoint["actor"])
 
-    print(checkpoint["env_steps"], evaluate(env, actor, episodes=eval_episodes, seed=eval_seed))
-    print("random", evaluate(env, episodes=eval_episodes, seed=eval_seed))
+    print(checkpoint["env_steps"], helper.evaluate(env, actor, episodes=eval_episodes, seed=eval_seed))
+    print("random", helper.evaluate(env, episodes=eval_episodes, seed=eval_seed))
     writer.close()
 
-@torch.no_grad()
-def evaluate(env, actor=None, episodes=100, seed=None):
-    if actor is not None:
-        actor.eval()
-    if seed is not None:
-        scenario_rng = np.random.default_rng(seed)
-        for distribution in env.env_key_to_distribution_map.values():
-            set_distribution_rng(distribution, scenario_rng)
-
-    wins = 0
-    total_reward = 0.0
-    total_raw_reward = 0.0
-    enemies_killed = 0
-    for episode in range(episodes):
-        if seed is not None:
-            episode_seed = (seed + episode) % (2**32)
-            # Team order is also shuffled with Python's global RNG.
-            random.seed(episode_seed)
-            np.random.seed(episode_seed)
-            torch.manual_seed(episode_seed)
-        env.reset()
-        reward_divisor = env.max_reward / env.reward_scale_rate if env.reward_scale else 1.0
-        terminated = False
-        while not terminated:
-            mask = np.asarray(env.get_avail_actions(), dtype=bool)
-            if actor is None:
-                actions = [int(np.random.choice(np.flatnonzero(row))) for row in mask]
-            else:
-                obs = torch.as_tensor(np.asarray(env.get_obs()), dtype=torch.float32)
-                logits = actor(obs).masked_fill(~torch.as_tensor(mask), -torch.inf)
-                actions = Categorical(logits=logits).sample().tolist()
-
-            reward, terminated, info = env.step(actions)
-            total_reward += reward
-            total_raw_reward += reward * reward_divisor
-
-        wins += int(info["battle_won"])
-        enemies_killed += info["dead_enemies"]
-
-    return {
-        "win_rate": wins / episodes,
-        "mean_return": total_reward / episodes,
-        "mean_raw_return": total_raw_reward / episodes,
-        "mean_enemies_killed": enemies_killed / episodes,
-    }
 
 if __name__ == "__main__":
     parser = ArgumentParser()
