@@ -279,34 +279,52 @@ def main(
                 reference_log_probs = torch.as_tensor(np.stack(rollout["old_log_probs"]), dtype=torch.float32)
                 
 
-                chunks_per_batch = 16
+                chunks_per_batch = 16 # minibatch size (16 chunks of 4 steps)
                 done = torch.as_tensor(rollout["terminated"], dtype=torch.bool)
 
                 # BATCH AND TRAIN
-                for _ in range(n_ppo_passes):
-                    for idx in torch.randperm(len(actions)//4).split(chunks_per_batch):
-                        # do the masking and calculating probability distributions again
-                        logits = actor(observations[idx])
-                        
-                        masked_logits = logits.masked_fill(~action_masks[idx], -torch.inf)
-                        new_distribution = Categorical(logits=masked_logits)
-                        new_log_probs = new_distribution.log_prob(actions[idx])
+                for _ in range(n_ppo_passes): # TODO 
+                    for minibatch in torch.randperm(len(actions)//4).split(chunks_per_batch): # ex. [[2, 5, 0], [3, 6, 1], ...]
+                        # Rerun the obs into the actors, obtaining 4 step chunks of the actor logits
+                        minibatch_logits = []
+                        minibatch_step_ids = []
+                        # working through each [2, 5, 0] minibatch
+                        for chunk_start in minibatch * 4: # * 4 for the actual starting indexes
+                            replay_hidden = rollout["hidden"][chunk_start]
+                            chunk_logits = []
+                            for chunk_step in range(chunk_start, chunk_start+4): # iterating through the 4 steps
+                                logits_t, replay_hidden = actor(observations[chunk_step], replay_hidden)
+                                chunk_logits.append(logits_t)
 
-                        predictions = critic(global_states[idx]).squeeze(-1)
+                            chunk_logits = torch.stack(chunk_logits)  # [4 steps, 10 allies, 17 actions]
+                            step_ids = torch.tensor(range(chunk_start, chunk_start+4))
+                            minibatch_logits.append(chunk_logits)
+                            minibatch_step_ids.extend(step_ids) # extend concats the lists, ends up being shape (64, 10, 17)
                         
-                        active = ~action_masks[idx][:, :, 0] # we need to only consider ALIVE allies for actor, we take action mask, select ally action index 0 (reserved for dead allies), then flip the boolean using ~. asking: "who is not dead?" 
+                        minibatch_logits = torch.stack(minibatch_logits) # shape (16, 4, 10, 17)
+                        minibatch_logits = torch.cat(minibatch_logits) # shape (64, 10, 17)
+
+                        masked_chunk_logits = minibatch_logits.masked_fill(~action_masks[minibatch_step_ids], -torch.inf) # need a mask for each step
+                        
+                        new_distribution = Categorical(logits=masked_chunk_logits) # [64 steps, 10 allies, 17 probabilities]
+                        new_log_probs = new_distribution.log_prob(actions[minibatch_step_ids]) # [64 steps, 10 allies, 1 log probability of action taken]
+    
+                        predictions = critic(global_states[minibatch_step_ids]).squeeze(-1)
+                        
+                        active = ~action_masks[minibatch_step_ids][:, :, 0] # we need to only consider ALIVE allies for actor, we take action mask, select ally action index 0 (reserved for dead allies), then flip the boolean using ~. asking: "who is not dead?" 
+                        
                         mean_entropy = new_distribution.entropy()[active].mean() # boolean indexing
                         
-                        ratio = torch.exp(new_log_probs - reference_log_probs[idx])
+                        ratio = torch.exp(new_log_probs - reference_log_probs[minibatch_step_ids]) # [4 steps, 10 allies, 1 ratio]
                         
-                        ordinary_score = ratio * per_ally_advantages[idx]
-                        clipped_score  = torch.clamp(ratio, 0.8, 1.2) * per_ally_advantages[idx]
+                        ordinary_score = ratio * per_ally_advantages[minibatch_step_ids] # score measures how much we adjust/how bad are we doing
+                        clipped_score  = torch.clamp(ratio, 0.8, 1.2) * per_ally_advantages[minibatch_step_ids]
                         
                         ppo_loss = -torch.min(ordinary_score, clipped_score)[active].mean()
                         actor_loss = ppo_loss - 0.01 * mean_entropy
 
                         
-                        critic_loss = ((predictions - targets[idx]) ** 2).mean()
+                        critic_loss = ((predictions - targets[minibatch_step_ids]) ** 2).mean()
 
 
                         # Clear old gradients, backpropagate each loss, update each network.
