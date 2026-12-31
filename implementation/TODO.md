@@ -9,6 +9,4 @@ Analysis on whats different between RNN and normal MAPPO
 
 THURS
 
-Implement Critic class
-
-miplement critic RNN
+analyze results
