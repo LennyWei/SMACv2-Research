@@ -54,7 +54,7 @@ class Critic(nn.Module):
         # Update hidden state
         hidden = self.gru(x, hidden)
         # Produce values
-        values = self.output(hidden)
+        values = self.output(hidden).squeeze(1) # turns (5, 1) to (5,)
         
         return values, hidden
         

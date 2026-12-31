@@ -192,7 +192,6 @@ def main(
                 old_log_probs = policy.log_prob(chosen).cpu().numpy()
                  
                 value, critic_hidden = critic(state_tensor, obs_tensor, critic_hidden) # tensor of (5,)
-                value = value.squeeze(1)  # squeeze takes (5, 1) -> (5,)
 
             actions = chosen.tolist()
             
@@ -232,7 +231,7 @@ def main(
                             # re calculate 
                             state = torch.as_tensor(env.get_state(), dtype=torch.float32)
                             obs = torch.as_tensor(env.get_obs(), dtype=torch.float32)
-                            next_value = critic(state, obs, critic_hidden)[0].squeeze(1) # dont wanna change c_hidden
+                            next_value = critic(state, obs, critic_hidden)[0] # dont wanna change c_hidden
 
                     else:
                         next_value = rollout["values"][i+1]
@@ -278,7 +277,7 @@ def main(
                     spread = team_advantages.std(unbiased=False)
                     actor_advantages = (team_advantages - mean) / (spread + 1e-8) # protects against divide by 0
                 
-                per_ally_advantages = actor_advantages[:, None].expand_as(actions) # this will expand such that each ally will have their own advantage for their action taken (which is the same advantage tho)
+
 
                 # PPO, get the reference log probs (we already stored this)
                 reference_log_probs = torch.as_tensor(np.stack(rollout["old_log_probs"]), dtype=torch.float32)
@@ -293,40 +292,56 @@ def main(
                         # Rerun the obs into the actors, obtaining 4 step chunks of the actor logits
                         minibatch_logits = []
                         minibatch_step_ids = []
+                        
+                        minibatch_values = []
                         # working through each [2, 5, 0] minibatch
                         for chunk_start in minibatch * 4: # * 4 for the actual starting indexes
                             replay_hidden = rollout["hidden"][chunk_start]
+                            replay_critic_hidden = rollout["critic_hidden"][chunk_start]
                             chunk_logits = []
+                            chunk_values = []
                             for chunk_step in range(chunk_start, chunk_start+4): # iterating through the 4 steps
-                                logits_t, replay_hidden = actor(observations[chunk_step], replay_hidden)
+                                logits_t, replay_hidden = actor(observations[chunk_step], replay_hidden) # ACTOR
+                                value, replay_critic_hidden = critic(global_states[chunk_step], observations[chunk_step], replay_critic_hidden)
                                 if done[chunk_step]:
                                     replay_hidden = torch.zeros_like(replay_hidden) # zero like grabs the shape
+                                    replay_critic_hidden = torch.zeros_like(replay_critic_hidden) 
                                 chunk_logits.append(logits_t)
+                                chunk_values.append(value) 
+                                
+                                
 
                             chunk_logits = torch.stack(chunk_logits)  # [4 steps, 10 allies, 17 actions]
-                            minibatch_logits.append(chunk_logits)
+                            minibatch_logits.append(chunk_logits) # ends up being shape (16, 4, 10, 17)
                             
                             step_ids = torch.tensor(range(chunk_start, chunk_start+4))
-                            minibatch_step_ids.extend(step_ids) # extend concats the lists, ends up being shape (64, 10, 17)
+                            minibatch_step_ids.extend(step_ids) # extend concats the lists, ends up being shape (64,) a list of tensors [tensor(9), tensor(10),... ]
+                            
+                            chunk_values = torch.stack(chunk_values)
+                            minibatch_values.append(chunk_values)
                         
                         
                         minibatch_logits = torch.cat(minibatch_logits) # shape (64, 10, 17)
-
-                        masked_chunk_logits = minibatch_logits.masked_fill(~action_masks[minibatch_step_ids], -torch.inf) # need a mask for each step
+                        predictions = torch.cat(minibatch_values) # shape (64, 5)
+                        minibatch_step_ids = torch.stack(minibatch_step_ids) # shape
+                        
+            
+                        
+                        masked_chunk_logits = minibatch_logits.masked_fill(~action_masks[minibatch_step_ids], -torch.inf) # MASK OUT DEAD AGENTS
                         
                         new_distribution = Categorical(logits=masked_chunk_logits) # [64 steps, 10 allies, 17 probabilities]
                         new_log_probs = new_distribution.log_prob(actions[minibatch_step_ids]) # [64 steps, 10 allies, 1 log probability of action taken]
     
-                        predictions = critic(global_states[minibatch_step_ids]).squeeze(-1)
+                        
                         
                         active = ~action_masks[minibatch_step_ids][:, :, 0] # we need to only consider ALIVE allies for actor, we take action mask, select ally action index 0 (reserved for dead allies), then flip the boolean using ~. asking: "who is not dead?" 
                     # -----------PPO-----------
                         mean_entropy = new_distribution.entropy()[active].mean() # boolean indexing
                         
-                        ratio = torch.exp(new_log_probs - reference_log_probs[minibatch_step_ids]) # [4 steps, 10 allies, 1 ratio]
+                        ratio = torch.exp(new_log_probs - reference_log_probs[minibatch_step_ids]) # [4 steps, 10 allies, 1 ratio] remember this means: new_prob / old_prob bc of log probs + exp combo
                         
-                        ordinary_score = ratio * per_ally_advantages[minibatch_step_ids] # score measures how much we adjust/how bad are we doing
-                        clipped_score  = torch.clamp(ratio, 0.8, 1.2) * per_ally_advantages[minibatch_step_ids] # paper did [0.9, 1.1]
+                        ordinary_score = ratio * actor_advantages[minibatch_step_ids] # score measures how much we adjust/how bad are we doing
+                        clipped_score  = torch.clamp(ratio, 0.8, 1.2) * actor_advantages[minibatch_step_ids] # paper did [0.9, 1.1]
                         
                         ppo_loss = -torch.min(ordinary_score, clipped_score)[active].mean()
                         actor_loss = ppo_loss - 0.01 * mean_entropy
@@ -342,6 +357,7 @@ def main(
                         critic_loss.backward()
                         
                         actor_grad_norm = nn.utils.clip_grad_norm_(actor.parameters(), max_norm=0.5) # clips the gradient
+                        critic_grad_norm = nn.utils.clip_grad_norm_(critic.parameters(), max_norm=0.5)
                         
                         actor_optimizer.step()
                         critic_optimizer.step()
