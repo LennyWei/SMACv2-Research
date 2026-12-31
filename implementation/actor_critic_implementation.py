@@ -10,7 +10,7 @@ class Actor(nn.Module):
 
         self.encoder = nn.Sequential(
             nn.Linear(obs_size, 64), # arbitrary 64 neurons
-            nn.Tanh(),
+            nn.ReLU(),
         )
 
         self.gru = nn.GRUCell(64, 64) 
@@ -35,7 +35,7 @@ class Critic(nn.Module):
         
         self.encoder = nn.Sequential(
             nn.Linear(state_size+obs_size+n_agents, 64),
-            nn.Tanh(),
+            nn.ReLU(),
         )
         # Define GRU
         self.gru = nn.GRUCell(64, 64)

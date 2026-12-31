@@ -96,8 +96,10 @@ def main(
     # critic.to(device)
     print(next(actor.parameters()).device)  # cuda:0 on your machine    
     
-    actor_optimizer = torch.optim.Adam(actor.parameters(), lr=3e-4)
-    critic_optimizer = torch.optim.Adam(critic.parameters(), lr=3e-4)
+    actor_lr = 5e-4 # decays linearly to 0 over max_env_steps
+    max_env_steps = 10_000_000 # training length in the paper
+    actor_optimizer = torch.optim.Adam(actor.parameters(), lr=actor_lr, eps=1e-5)
+    critic_optimizer = torch.optim.Adam(critic.parameters(), lr=1e-3, eps=1e-5)
     
     rollout = {
         "observation": [],
@@ -114,7 +116,8 @@ def main(
     
     n_ppo_passes = 4
     gamma = 0.99
-    gae_lambda = 0.95
+    gae_lambda = 0.995
+    entropy_coeff = 0.0
     total_env_steps = 0
     completed_episodes = 0
     
@@ -177,8 +180,6 @@ def main(
             mask_tensor = torch.as_tensor(mask, dtype=torch.bool)
             state_tensor = torch.as_tensor(state, dtype=torch.float32)
             
-             
-
             
             actions = []
             
@@ -243,8 +244,6 @@ def main(
 
                     td_errors.append(td_error)
                 
-                # TODO
-                
                 # GAE Generalized Advantage Estimate 
                 advantage = [0] * len(td_errors)
                 next_advantage = 0.0
@@ -272,19 +271,21 @@ def main(
 
                 # actor gets normalized advantages
                 actor_advantages = team_advantages
+                alive =  ~action_masks[:, :, 0]
                 if team_advantages.numel() > 1: # we normalize each advantage
-                    mean = team_advantages.mean()
-                    spread = team_advantages.std(unbiased=False)
+                    mean = team_advantages[alive].mean()
+                    spread = team_advantages[alive].std(unbiased=False)
                     actor_advantages = (team_advantages - mean) / (spread + 1e-8) # protects against divide by 0
                 
-
 
                 # PPO, get the reference log probs (we already stored this)
                 reference_log_probs = torch.as_tensor(np.stack(rollout["old_log_probs"]), dtype=torch.float32)
                 
-
                 chunks_per_batch = 16 # minibatch size (16 chunks of 4 steps)
                 done = torch.as_tensor(rollout["terminated"], dtype=torch.bool) # shape [256]
+
+                # linear learning rate decay for the actor
+                actor_optimizer.param_groups[0]["lr"] = actor_lr * max(0.0, 1 - total_env_steps / max_env_steps)
 
                 # BATCH AND TRAIN
                 for _ in range(n_ppo_passes):
@@ -327,7 +328,7 @@ def main(
                         
             
                         
-                        masked_chunk_logits = minibatch_logits.masked_fill(~action_masks[minibatch_step_ids], -torch.inf) # MASK OUT DEAD AGENTS
+                        masked_chunk_logits = minibatch_logits.masked_fill(~action_masks[minibatch_step_ids], -torch.inf) # MASK OUT ILLEGAL ACTIONS
                         
                         new_distribution = Categorical(logits=masked_chunk_logits) # [64 steps, 10 allies, 17 probabilities]
                         new_log_probs = new_distribution.log_prob(actions[minibatch_step_ids]) # [64 steps, 10 allies, 1 log probability of action taken]
@@ -341,10 +342,10 @@ def main(
                         ratio = torch.exp(new_log_probs - reference_log_probs[minibatch_step_ids]) # [4 steps, 10 allies, 1 ratio] remember this means: new_prob / old_prob bc of log probs + exp combo
                         
                         ordinary_score = ratio * actor_advantages[minibatch_step_ids] # score measures how much we adjust/how bad are we doing
-                        clipped_score  = torch.clamp(ratio, 0.8, 1.2) * actor_advantages[minibatch_step_ids] # paper did [0.9, 1.1]
+                        clipped_score  = torch.clamp(ratio, 0.9, 1.1) * actor_advantages[minibatch_step_ids]
                         
                         ppo_loss = -torch.min(ordinary_score, clipped_score)[active].mean()
-                        actor_loss = ppo_loss - 0.01 * mean_entropy
+                        actor_loss = ppo_loss - entropy_coeff * mean_entropy
 
                         
                         critic_loss = ((predictions - targets[minibatch_step_ids]) ** 2).mean()
