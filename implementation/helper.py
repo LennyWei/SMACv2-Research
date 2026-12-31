@@ -65,6 +65,7 @@ def evaluate(env, actor=None, episodes=100, seed=None):
             np.random.seed(episode_seed)
             torch.manual_seed(episode_seed)
         env.reset()
+        hidden = None # GRU when given None defaults to zeros
         reward_divisor = env.max_reward / env.reward_scale_rate if env.reward_scale else 1.0
         terminated = False
         while not terminated:
